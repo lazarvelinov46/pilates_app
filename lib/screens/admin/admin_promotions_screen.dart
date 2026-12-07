@@ -82,9 +82,13 @@ class _AdminPromotionsScreenState extends State<AdminPromotionsScreen> {
     }
     Package? selectedPkg;
     DateTime? expiresAt;
+    // True while an assignment is in flight: disables the buttons so a second
+    // tap cannot start a second assignment (which created duplicate promotions).
+    bool submitting = false;
     final formKey = GlobalKey<FormState>();
     showDialog(
       context: ctx,
+      barrierDismissible: false,
       builder: (dCtx) => StatefulBuilder(
         builder: (dCtx, setSt) => AlertDialog(
           title: Text('Assign Promotion\n${user['name']} ${user['surname']}'),
@@ -124,25 +128,37 @@ class _AdminPromotionsScreenState extends State<AdminPromotionsScreen> {
             ]),
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(dCtx), child: const Text('Cancel')),
+            TextButton(onPressed: submitting ? null : () => Navigator.pop(dCtx), child: const Text('Cancel')),
             ElevatedButton(
-              onPressed: () async {
+              onPressed: submitting ? null : () async {
                 if (!formKey.currentState!.validate() || expiresAt == null) return;
-                await _userService.assignPromotionFromPackage(
-                  userId: user['uid'],
-                  package: selectedPkg!,
-                  expiresAt: expiresAt!,
-                  assignedByUid: _assignerUid,
-                  assignedByName: _assignerName,
-                  targetUserName: '${user['name']} ${user['surname']}',
-                  targetUserEmail: user['email'],
-                );
-                if (dCtx.mounted) {
-                  Navigator.pop(dCtx);
-                  ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text('Promotion assigned to ${user['email']}')));
+                setSt(() => submitting = true);
+                try {
+                  await _userService.assignPromotionFromPackage(
+                    userId: user['uid'],
+                    package: selectedPkg!,
+                    expiresAt: expiresAt!,
+                    assignedByUid: _assignerUid,
+                    assignedByName: _assignerName,
+                    targetUserName: '${user['name']} ${user['surname']}',
+                    targetUserEmail: user['email'],
+                  );
+                  if (dCtx.mounted) Navigator.pop(dCtx);
+                  if (ctx.mounted) {
+                    ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text('Promotion assigned to ${user['email']}')));
+                  }
+                } catch (e) {
+                  // The assignment is atomic, so nothing was saved: it is safe
+                  // to let the admin try again.
+                  if (dCtx.mounted) setSt(() => submitting = false);
+                  if (ctx.mounted) {
+                    ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text(friendlyError(e))));
+                  }
                 }
               },
-              child: const Text('Assign'),
+              child: submitting
+                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Text('Assign'),
             ),
           ],
         ),
