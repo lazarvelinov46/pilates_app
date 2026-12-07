@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../../models/package_model.dart';
@@ -5,6 +6,7 @@ import '../../services/auth_service.dart';
 import '../../services/package_service.dart';
 import '../../services/user_service.dart';
 import '../../theme.dart';
+import '../../utils/firestore_errors.dart';
 
 class AdminPromotionsScreen extends StatefulWidget {
   const AdminPromotionsScreen({super.key});
@@ -38,19 +40,41 @@ class _AdminPromotionsScreenState extends State<AdminPromotionsScreen> {
 
   @override
   void dispose() {
+    _debounce?.cancel();
     _searchController.dispose();
     super.dispose();
   }
 
-  Future<void> _search(String query) async {
+  /// Search runs 400 ms after the last keystroke instead of on every
+  /// keystroke (each search is a query of up to 20 user docs).
+  Timer? _debounce;
+
+  void _search(String query) {
+    _debounce?.cancel();
     if (query.trim().isEmpty) { setState(() => _searchResults = []); return; }
+    _debounce = Timer(const Duration(milliseconds: 400), () => _runSearch(query));
+  }
+
+  Future<void> _runSearch(String query) async {
+    if (!mounted) return;
     setState(() => _searching = true);
-    final results = await _userService.searchUsersByEmail(query);
-    setState(() { _searchResults = results; _searching = false; });
+    try {
+      final results = await _userService.searchUsersByEmail(query);
+      if (!mounted || query != _searchController.text) return;
+      setState(() => _searchResults = results);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(friendlyError(e))));
+      }
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
   }
 
   void _showAssignDialog(BuildContext ctx, Map<String, dynamic> user) async {
-    final packages = await _packageService.getPackages();
+    // Packages rarely change: served from the local cache (refreshed by the
+    // Packages tab), server only when nothing is cached.
+    final packages = await _packageService.getPackages(preferCache: true);
     if (!ctx.mounted) return;
     if (packages.isEmpty) {
       ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('No packages available. Create one first.')));

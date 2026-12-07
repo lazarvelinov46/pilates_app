@@ -1,5 +1,6 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../models/booking_model.dart';
+import '../utils/read_logger.dart';
 
 class BookingService {
   final FirebaseFirestore _db = FirebaseFirestore.instance;
@@ -20,8 +21,14 @@ class BookingService {
       // ── ALL READS FIRST ──────────────────────────────────────────────────
       final userSnap = await tx.get(userRef);
       final sessionSnap = await tx.get(sessionRef);
+      ReadLogger.manual('bookSession.tx(user+session)', 2);
 
       final userData = userSnap.data()!;
+      // Denormalized onto the booking so the admin attendees list needs no
+      // per-attendee user read.
+      final userName =
+          '${userData['name'] ?? ''} ${userData['surname'] ?? ''}'.trim();
+      final userEmail = userData['email'] as String? ?? '';
 
       // ── Session validation ───────────────────────────────────────────────
       if (!sessionSnap.exists) throw Exception('Session does not exist');
@@ -96,7 +103,8 @@ class BookingService {
           .where('userId', isEqualTo: userId)
           .where('sessionId', isEqualTo: sessionId)
           .where('status', isEqualTo: 'active')
-          .get();
+          .limit(1)
+          .loggedGet('bookSession.duplicateGuard');
       if (existing.docs.isNotEmpty) {
         throw Exception('You already booked this session');
       }
@@ -122,7 +130,9 @@ class BookingService {
           'status': 'active',
           'reminderSent': false,
           'isTrialBooking': true,
-          'attendanceRecorded': false,   // ← add this
+          'attendanceRecorded': false,
+          'userName': userName,
+          'userEmail': userEmail,
           // No promotionCreatedAt — linked when promotion is assigned.
         });
 
@@ -146,7 +156,9 @@ class BookingService {
         'status': 'active',
         'reminderSent': false,
         'isTrialBooking': false,
-        'attendanceRecorded': false,   // ← add this
+        'attendanceRecorded': false,
+        'userName': userName,
+        'userEmail': userEmail,
         if (promoCreatedAt != null) 'promotionCreatedAt': promoCreatedAt,
       });
 
@@ -174,6 +186,7 @@ class BookingService {
       final bookingSnap = await tx.get(bookingRef);
       final sessionSnap = await tx.get(sessionRef);
       final userSnap = await tx.get(userRef);
+      ReadLogger.manual('cancelBooking.tx(booking+session+user)', 3);
 
       // ── VALIDATION ───────────────────────────────────────────────────────
       if (!bookingSnap.exists) throw Exception('Booking not found');
@@ -237,52 +250,13 @@ class BookingService {
   }
 
   // ---------------- QUERIES ----------------
+  //
+  // Every query here is bounded: by a time window, by a promotion, or by
+  // limit(). None of them grows with the user's lifetime booking history.
 
-  /// One-shot fetch — returns session IDs with an active booking.
-  Future<Set<String>> getUserActiveBookings(String userId) async {
-    final snap = await _db
-        .collection('bookings')
-        .where('userId', isEqualTo: userId)
-        .where('status', isEqualTo: 'active')
-        .get();
-    return snap.docs.map((d) => d['sessionId'] as String).toSet();
-  }
-
-  /// Real-time stream of session IDs that the user has an active booking for.
-  /// The BookingScreen subscribes to this so the UI updates immediately when
-  /// another device or the backend changes a booking's status.
-  Stream<Set<String>> getUserActiveBookingsStream(String userId) {
-    return _db
-        .collection('bookings')
-        .where('userId', isEqualTo: userId)
-        .where('status', isEqualTo: 'active')
-        .snapshots()
-        .map((snap) =>
-            snap.docs.map((d) => d['sessionId'] as String).toSet());
-  }
-
-  Future<List<Booking>> getActiveBookingsForUser(String userId) async {
-    final snap = await _db
-        .collection('bookings')
-        .where('userId', isEqualTo: userId)
-        .where('status', isEqualTo: 'active')
-        .orderBy('sessionStartsAt')
-        .get();
-    return snap.docs.map((d) => Booking.fromFirestore(d)).toList();
-  }
-
-  Stream<List<Booking>> getActiveBookingsForUserStream(String userId) {
-    return _db
-        .collection('bookings')
-        .where('userId', isEqualTo: userId)
-        .where('status', isEqualTo: 'active')
-        .orderBy('sessionStartsAt')
-        .snapshots()
-        .map((snap) =>
-            snap.docs.map((d) => Booking.fromFirestore(d)).toList());
-  }
-
-  /// Returns only future bookings (session hasn't started yet).
+  /// The user's future active bookings. A user only ever has a handful.
+  /// Shared app-wide through [UserDataRepository]; don't call this from
+  /// `build()`.
   Stream<List<Booking>> getUpcomingBookingsStream(String userId) {
     final now = Timestamp.fromDate(DateTime.now());
     return _db
@@ -291,29 +265,13 @@ class BookingService {
         .where('status', isEqualTo: 'active')
         .where('sessionStartsAt', isGreaterThan: now)
         .orderBy('sessionStartsAt')
-        .snapshots()
+        .loggedSnapshots('user.upcomingBookings')
         .map((snap) =>
             snap.docs.map((d) => Booking.fromFirestore(d)).toList());
   }
 
-  /// Past sessions the user attended (active bookings with sessionStartsAt < now).
-  /// Requires a Firestore composite index:
-  ///   Collection: bookings  |  userId ASC, status ASC, sessionStartsAt DESC
-  Future<List<Booking>> getCompletedBookingsForUser(String userId) async {
-    final now = Timestamp.fromDate(DateTime.now());
-    final snap = await _db
-        .collection('bookings')
-        .where('userId', isEqualTo: userId)
-        .where('status', isEqualTo: 'active')
-        .where('sessionStartsAt', isLessThan: now)
-        .orderBy('sessionStartsAt', descending: true)
-        .get();
-    return snap.docs.map((d) => Booking.fromFirestore(d)).toList();
-  }
-
-  /// Future bookings the admin cancelled — shown as "Cancelled by Studio" in UI.
-  /// Requires a composite Firestore index:
-  ///   Collection: bookings | userId ASC, status ASC, sessionStartsAt ASC
+  /// Future bookings the admin cancelled, shown as "Cancelled by Studio".
+  /// Index: bookings | userId ASC, status ASC, sessionStartsAt ASC
   Stream<List<Booking>> getAdminCancelledUpcomingStream(String userId) {
     final now = Timestamp.fromDate(DateTime.now());
     return _db
@@ -322,19 +280,81 @@ class BookingService {
         .where('status', isEqualTo: 'cancelled_by_admin')
         .where('sessionStartsAt', isGreaterThan: now)
         .orderBy('sessionStartsAt')
-        .snapshots()
+        .loggedSnapshots('user.adminCancelledUpcoming')
         .map((snap) =>
             snap.docs.map((d) => Booking.fromFirestore(d)).toList());
   }
 
-  /// Real-time stream of all active bookings for a specific session.
-  /// Used by the admin attendees screen to show who has booked a session.
+  /// The single most recent past booking (Home "Last session" card).
+  /// Index: bookings | userId ASC, status ASC, sessionStartsAt DESC
+  Future<Booking?> getLastCompletedBooking(String userId) async {
+    final snap = await _db
+        .collection('bookings')
+        .where('userId', isEqualTo: userId)
+        .where('status', isEqualTo: 'active')
+        .where('sessionStartsAt',
+            isLessThan: Timestamp.fromDate(DateTime.now()))
+        .orderBy('sessionStartsAt', descending: true)
+        .limit(1)
+        .loggedGet('home.lastCompletedBooking');
+    if (snap.docs.isEmpty) return null;
+    return Booking.fromFirestore(snap.docs.first);
+  }
+
+  /// Past bookings charged to the promotion created at [promotionCreatedAt].
+  /// Bounded by the promotion's size. Matches on a 1 ms window because the
+  /// app has always compared these timestamps at millisecond precision.
+  /// Index: bookings | userId ASC, status ASC, promotionCreatedAt ASC
+  Future<List<Booking>> getCompletedBookingsForPromotion(
+    String userId,
+    DateTime promotionCreatedAt,
+  ) async {
+    final ms = promotionCreatedAt.millisecondsSinceEpoch;
+    final snap = await _db
+        .collection('bookings')
+        .where('userId', isEqualTo: userId)
+        .where('status', isEqualTo: 'active')
+        .where('promotionCreatedAt',
+            isGreaterThanOrEqualTo: Timestamp.fromMillisecondsSinceEpoch(ms))
+        .where('promotionCreatedAt',
+            isLessThan: Timestamp.fromMillisecondsSinceEpoch(ms + 1))
+        .loggedGet('home.completedForPromotion');
+    final now = DateTime.now();
+    return snap.docs
+        .map((d) => Booking.fromFirestore(d))
+        .where((b) => b.sessionStartsAt.isBefore(now))
+        .toList()
+      ..sort((a, b) => b.sessionStartsAt.compareTo(a.sessionStartsAt));
+  }
+
+  /// Most recent past bookings without a promotion link (legacy single-field
+  /// promotions). Firestore can't query "field missing", so this reads a
+  /// bounded page and filters on the client.
+  Future<List<Booking>> getRecentLegacyCompletedBookings(String userId,
+      {int limit = 30}) async {
+    final snap = await _db
+        .collection('bookings')
+        .where('userId', isEqualTo: userId)
+        .where('status', isEqualTo: 'active')
+        .where('sessionStartsAt',
+            isLessThan: Timestamp.fromDate(DateTime.now()))
+        .orderBy('sessionStartsAt', descending: true)
+        .limit(limit)
+        .loggedGet('home.legacyCompleted');
+    return snap.docs
+        .map((d) => Booking.fromFirestore(d))
+        .where((b) => b.promotionCreatedAt == null)
+        .toList();
+  }
+
+  /// Real-time stream of all active bookings for one session (≤ capacity).
+  /// Used by the admin attendees screen.
   Stream<List<Booking>> getBookingsForSession(String sessionId) {
     return _db
         .collection('bookings')
         .where('sessionId', isEqualTo: sessionId)
         .where('status', isEqualTo: 'active')
-        .snapshots()
+        .loggedSnapshots('admin.sessionAttendees')
         .map((snap) =>
             snap.docs.map((d) => Booking.fromFirestore(d)).toList());
   }

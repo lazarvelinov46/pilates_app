@@ -5,18 +5,27 @@ import '../models/notification_model.dart';
 import '../services/notification_service.dart';
 import '../theme.dart';
 
-class NotificationsScreen extends StatelessWidget {
+class NotificationsScreen extends StatefulWidget {
   const NotificationsScreen({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    final userId = FirebaseAuth.instance.currentUser!.uid;
-    final service = NotificationService();
+  State<NotificationsScreen> createState() => _NotificationsScreenState();
+}
 
+class _NotificationsScreenState extends State<NotificationsScreen> {
+  final String userId = FirebaseAuth.instance.currentUser!.uid;
+  final NotificationService service = NotificationService();
+
+  // Created once (was created in build()); capped at the newest 30.
+  late final Stream<List<AppNotification>> _stream =
+      service.notificationsStream(userId);
+
+  @override
+  Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Notifications')),
       body: StreamBuilder<List<AppNotification>>(
-        stream: service.notificationsStream(userId),
+        stream: _stream,
         builder: (context, snapshot) {
           if (snapshot.connectionState == ConnectionState.waiting) {
             return const Center(child: CircularProgressIndicator());

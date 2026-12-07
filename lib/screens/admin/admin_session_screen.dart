@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:intl/intl.dart';
 import '../../models/session_model.dart';
 import '../../services/session_service.dart';
 import '../../theme.dart';
+import '../../utils/firestore_errors.dart';
 import 'admin_session_attendees_screen.dart';
 
 class AdminSessionsScreen extends StatelessWidget {
@@ -25,9 +25,22 @@ class _AdminSessionsBodyState extends State<_AdminSessionsBody> {
   DateTime _selectedDate = DateTime.now();
   bool _calendarVisible = true;
 
-  @override
-  void initState() {
-    super.initState();
+  /// The month shown in the calendar. The listener covers exactly this month
+  /// and is only re-created when the admin changes month.
+  DateTime _displayMonth = DateTime(DateTime.now().year, DateTime.now().month);
+  late Stream<List<Session>> _monthStream =
+      _service.streamSessionsForMonth(_displayMonth);
+
+  void _changeMonth(DateTime month) {
+    final now = DateTime.now();
+    setState(() {
+      _displayMonth = DateTime(month.year, month.month);
+      _monthStream = _service.streamSessionsForMonth(_displayMonth);
+      // Keep the selected day inside the loaded month.
+      _selectedDate = (now.year == month.year && now.month == month.month)
+          ? now
+          : DateTime(month.year, month.month, 1);
+    });
   }
 
   @override
@@ -138,7 +151,7 @@ class _AdminSessionsBodyState extends State<_AdminSessionsBody> {
                   if (ctx.mounted) {
                     ScaffoldMessenger.of(ctx).showSnackBar(
                       SnackBar(
-                        content: Text(e.toString().replaceFirst('Exception: ', '')),
+                        content: Text(friendlyError(e)),
                         backgroundColor: AppTheme.errorRed,
                       ),
                     );
@@ -285,17 +298,12 @@ class _AdminSessionsBodyState extends State<_AdminSessionsBody> {
 
   @override
   Widget build(BuildContext context) {
-    return StreamBuilder<QuerySnapshot>(
-      stream: FirebaseFirestore.instance
-          .collection('sessions')
-          .orderBy('startsAt')
-          .snapshots(),
+    return StreamBuilder<List<Session>>(
+      // Stable stream for the visible month only (was: the whole sessions
+      // collection, re-subscribed on every rebuild).
+      stream: _monthStream,
       builder: (context, snapshot) {
-        final allSessions = snapshot.hasData
-            ? snapshot.data!.docs
-                .map((d) => Session.fromFirestore(d))
-                .toList()
-            : <Session>[];
+        final allSessions = snapshot.data ?? <Session>[];
 
         final todaysSessions = _sessionsForDate(allSessions);
 
@@ -313,6 +321,8 @@ class _AdminSessionsBodyState extends State<_AdminSessionsBody> {
               child: _calendarVisible
                   ? _AdminCalendar(
                       selectedDate: _selectedDate,
+                      displayMonth: _displayMonth,
+                      onMonthChanged: _changeMonth,
                       datesWithSessions: datesWithSessions,
                       onDateSelected: (date) {
                         setState(() => _selectedDate = date);
@@ -523,11 +533,15 @@ class _AdminSessionsBodyState extends State<_AdminSessionsBody> {
 
 class _AdminCalendar extends StatefulWidget {
   final DateTime selectedDate;
+  final DateTime displayMonth;
+  final ValueChanged<DateTime> onMonthChanged;
   final Set<DateTime> datesWithSessions;
   final ValueChanged<DateTime> onDateSelected;
 
   const _AdminCalendar({
     required this.selectedDate,
+    required this.displayMonth,
+    required this.onMonthChanged,
     required this.datesWithSessions,
     required this.onDateSelected,
   });
@@ -537,14 +551,8 @@ class _AdminCalendar extends StatefulWidget {
 }
 
 class _AdminCalendarState extends State<_AdminCalendar> {
-  late DateTime _displayMonth;
-
-  @override
-  void initState() {
-    super.initState();
-    _displayMonth =
-        DateTime(widget.selectedDate.year, widget.selectedDate.month);
-  }
+  // Month is owned by the parent so it can bound its query to it.
+  DateTime get _displayMonth => widget.displayMonth;
 
   @override
   Widget build(BuildContext context) {
@@ -604,7 +612,7 @@ class _AdminCalendarState extends State<_AdminCalendar> {
         Row(children: [
           IconButton(
             icon: const Icon(Icons.chevron_left),
-            onPressed: () => setState(() => _displayMonth =
+            onPressed: () => widget.onMonthChanged(
                 DateTime(_displayMonth.year, _displayMonth.month - 1)),
           ),
           Expanded(
@@ -616,7 +624,7 @@ class _AdminCalendarState extends State<_AdminCalendar> {
           ),
           IconButton(
             icon: const Icon(Icons.chevron_right),
-            onPressed: () => setState(() => _displayMonth =
+            onPressed: () => widget.onMonthChanged(
                 DateTime(_displayMonth.year, _displayMonth.month + 1)),
           ),
         ]),

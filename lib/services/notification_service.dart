@@ -11,6 +11,7 @@ import 'package:timezone/timezone.dart' as tz;
 
 import '../models/notification_model.dart';
 import '../models/session_model.dart';
+import '../utils/read_logger.dart';
 
 /// Top-level handler for FCM background messages (required by firebase_messaging).
 /// Must be a top-level function — cannot be a class method.
@@ -149,25 +150,35 @@ class NotificationService {
 
   // ── Firestore notification stream (used by NotificationsScreen) ──────────
 
-  Stream<List<AppNotification>> notificationsStream(String userId) {
+  /// Newest [limit] notifications. The collection grows by one document per
+  /// booking forever, so the list is capped instead of reading all of it.
+  Stream<List<AppNotification>> notificationsStream(String userId,
+      {int limit = 30}) {
     return _db
         .collection('users')
         .doc(userId)
         .collection('notifications')
         .orderBy('createdAt', descending: true)
-        .snapshots()
+        .limit(limit)
+        .loggedSnapshots('notifications.list')
         .map((snap) =>
             snap.docs.map(AppNotification.fromFirestore).toList());
   }
 
-  /// Count of unread notifications (for the badge in the nav bar).
+  /// The badge shows "9+" above 9, so it never needs more than 10 documents.
+  static const int unreadBadgeCap = 10;
+
+  /// Count of unread notifications for the nav-bar badge, capped at
+  /// [unreadBadgeCap]. Shared through UserDataRepository; don't call from
+  /// `build()`.
   Stream<int> unreadCountStream(String userId) {
     return _db
         .collection('users')
         .doc(userId)
         .collection('notifications')
         .where('isRead', isEqualTo: false)
-        .snapshots()
+        .limit(unreadBadgeCap)
+        .loggedSnapshots('shell.unreadCount')
         .map((snap) => snap.docs.length);
   }
 
@@ -322,7 +333,10 @@ class NotificationService {
   Future<bool> _getNotificationsEnabled(String userId) async {
     if (userId.isEmpty) return false;
     try {
-      final doc = await _db.collection('users').doc(userId).get();
+      // The user doc is already kept live by UserDataRepository, so the
+      // cached copy is current; only falls back to the server if missing.
+      final doc = await getCacheFirst(
+          _db.collection('users').doc(userId), 'notif.userPrefs');
       final prefs = doc.data()?['preferences'] as Map<String, dynamic>?;
       return prefs?['notifications'] as bool? ?? true;
     } catch (_) {

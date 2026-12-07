@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:intl/intl.dart';
 
 import '../../../models/user_model.dart';
@@ -13,7 +12,9 @@ import '../../../services/notification_service.dart';
 import '../../../services/session_service.dart';
 import '../../../services/user_service.dart';
 import '../../../services/rating_service.dart';
+import '../../../services/user_data_repository.dart';
 import '../../../theme.dart';
+import '../../../utils/firestore_errors.dart';
 import '../booking/widgets/session_card.dart';
 import 'widgets/completed_sessions_sheet.dart';
 
@@ -32,11 +33,17 @@ class _HomeScreenState extends State<HomeScreen> {
   final SessionService _sessionService = SessionService();
   final RatingService _ratingService = RatingService();
 
+  // Shared, app-wide listeners: created once, never inside build().
+  late final UserDataRepository _repo = UserDataRepository.forUser(userId);
+
   List<Session> _upcomingSessions = [];
-  Set<String> _bookedSessionIds = {};
-  List<Booking> _completedBookings = [];
-  Map<String, SessionRating> _ratingsMap = {};
+  bool _quickBookLoaded = false;
   bool _loadingQuickBook = false;
+
+  /// Only the most recent past booking is loaded up front (1 read). The full
+  /// per-promotion history is loaded when the user opens that sheet.
+  Booking? _lastCompleted;
+  SessionRating? _lastCompletedRating;
 
   @override
   void initState() {
@@ -45,31 +52,58 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _loadData() async {
-    setState(() => _loadingQuickBook = true);
+    try {
+      // Reads only past bookings not yet recorded (usually none).
+      await _userService.syncAttendedSessions(userId);
+    } catch (e) {
+      debugPrint('syncAttendedSessions failed: $e');
+    }
 
-    await _userService.syncAttendedSessions(userId);
+    try {
+      final last = await _bookingService.getLastCompletedBooking(userId);
+      SessionRating? lastRating;
+      if (last != null) {
+        final ratings = await _ratingService
+            .getUserRatingsForSessions(userId, [last.sessionId]);
+        lastRating = ratings[last.sessionId];
+      }
+      if (!mounted) return;
+      setState(() {
+        _lastCompleted = last;
+        _lastCompletedRating = lastRating;
+      });
 
-    final results = await Future.wait([
-      _sessionService.getUpcomingSessions(limit: 3),
-      _bookingService.getUserActiveBookings(userId),
-      _bookingService.getCompletedBookingsForUser(userId),
-      _ratingService.getUserRatingsMap(userId),
-    ]);
+      final upcoming = await _repo.upcomingBookings.first;
+      await _notificationService
+          .syncReminders(upcoming.map((b) => b.sessionId).toSet());
 
-    if (!mounted) return;
-    final bookedSessionIds = results[1] as Set<String>;
-    setState(() {
-      _upcomingSessions = results[0] as List<Session>;
-      _bookedSessionIds = bookedSessionIds;
-      _completedBookings = results[2] as List<Booking>;
-      _ratingsMap = results[3] as Map<String, SessionRating>;
-      _loadingQuickBook = false;
-    });
-    await _notificationService.syncReminders(bookedSessionIds);
+      // Quick-book suggestions are only shown when nothing is booked.
+      _quickBookLoaded = false;
+      if (upcoming.isEmpty) await _loadQuickBook();
+    } catch (e) {
+      debugPrint('Home load failed: $e');
+    }
+  }
+
+  Future<void> _loadQuickBook() async {
+    if (_loadingQuickBook) return;
+    if (mounted) setState(() => _loadingQuickBook = true);
+    try {
+      final sessions = await _sessionService.getUpcomingSessions(limit: 3);
+      if (!mounted) return;
+      setState(() => _upcomingSessions = sessions);
+    } catch (e) {
+      debugPrint('Quick book load failed: $e');
+    } finally {
+      _quickBookLoaded = true;
+      if (mounted) setState(() => _loadingQuickBook = false);
+    }
   }
 
   void _onRatingSubmitted(SessionRating rating) {
-    setState(() => _ratingsMap[rating.sessionId] = rating);
+    if (rating.sessionId == _lastCompleted?.sessionId) {
+      setState(() => _lastCompletedRating = rating);
+    }
   }
 
   Future<void> _cancelBooking(Booking booking) async {
@@ -110,8 +144,7 @@ class _HomeScreenState extends State<HomeScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(
-                'Error: ${e.toString().replaceFirst('Exception: ', '')}'),
+            content: Text('Error: ${friendlyError(e)}'),
             backgroundColor: AppTheme.errorRed,
           ),
         );
@@ -125,7 +158,8 @@ class _HomeScreenState extends State<HomeScreen> {
         userId: userId,
         sessionId: session.id,
       );
-      setState(() => _bookedSessionIds.add(session.id));
+      // The shared upcomingBookings listener picks up the new booking by
+      // itself; no reload needed.
       await _notificationService.notifyBookingConfirmed(session);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -137,13 +171,11 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         );
       }
-      _loadData();
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(
-                'Booking failed: ${e.toString().replaceFirst('Exception: ', '')}'),
+            content: Text('Booking failed: ${friendlyError(e)}'),
             backgroundColor: AppTheme.errorRed,
           ),
         );
@@ -151,24 +183,35 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _openCompletedSessionsSheet(BuildContext context, AppUser user, Promotion promotion) {
-    final promoMs = promotion.createdAt.millisecondsSinceEpoch;
+  /// Loads this promotion's completed sessions (bounded by its size) and
+  /// their ratings only when the user actually opens the sheet.
+  Future<void> _openCompletedSessionsSheet(
+      BuildContext context, AppUser user, Promotion promotion) async {
     final isLegacyPromo = promotion.createdAt == DateTime(2000);
-
-    final filtered = _completedBookings.where((b) {
-      if (b.promotionCreatedAt != null) {
-        return b.promotionCreatedAt!.millisecondsSinceEpoch == promoMs;
-      }
-      return isLegacyPromo;
-    }).toList();
-
-    showCompletedSessionsSheet(
-      context: context,
-      completedBookings: filtered,
-      ratingsMap: _ratingsMap,
-      user: user,
-      onRatingSubmitted: _onRatingSubmitted,
-    );
+    try {
+      final bookings = isLegacyPromo
+          ? await _bookingService.getRecentLegacyCompletedBookings(userId)
+          : await _bookingService.getCompletedBookingsForPromotion(
+              userId, promotion.createdAt);
+      final ratings = await _ratingService.getUserRatingsForSessions(
+          userId, bookings.map((b) => b.sessionId));
+      if (!context.mounted) return;
+      showCompletedSessionsSheet(
+        context: context,
+        completedBookings: bookings,
+        ratingsMap: ratings,
+        user: user,
+        onRatingSubmitted: _onRatingSubmitted,
+      );
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Error: ${friendlyError(e)}'),
+          backgroundColor: AppTheme.errorRed,
+        ),
+      );
+    }
   }
 
   Future<void> _openRateDialogForBooking(
@@ -186,27 +229,47 @@ class _HomeScreenState extends State<HomeScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Home')),
       body: StreamBuilder<AppUser>(
-        stream: _userService.getUserStream(userId),
+        stream: _repo.user.stream,
         builder: (context, userSnap) {
-          if (userSnap.connectionState == ConnectionState.waiting) {
+          if (!userSnap.hasData) {
+            if (userSnap.hasError) {
+              return const Center(child: Text('Unable to load profile'));
+            }
             return const Center(child: CircularProgressIndicator());
           }
 
-          final user = userSnap.data;
-          if (user == null) {
-            return const Center(child: Text('Unable to load profile'));
-          }
+          final user = userSnap.data!;
           return StreamBuilder<List<Booking>>(
-            stream: _bookingService.getUpcomingBookingsStream(userId),
+            stream: _repo.upcomingBookings.stream,
             builder: (context, activeSnap) {
               return StreamBuilder<List<Booking>>(
-                stream: _bookingService.getAdminCancelledUpcomingStream(userId),
+                stream: _repo.adminCancelledUpcoming.stream,
                 builder: (context, cancelledSnap) {
-                  final activeBookings    = activeSnap.data ?? [];
-                  final cancelledBookings = cancelledSnap.data ?? [];
+                  // The listeners' lower bound is fixed when they start, so
+                  // drop anything that has started since.
+                  final now = DateTime.now();
+                  final activeBookings = (activeSnap.data ?? [])
+                      .where((b) => b.sessionStartsAt.isAfter(now))
+                      .toList();
+                  final cancelledBookings = (cancelledSnap.data ?? [])
+                      .where((b) => b.sessionStartsAt.isAfter(now))
+                      .toList();
+                  final bookedSessionIds =
+                      activeBookings.map((b) => b.sessionId).toSet();
 
                   final upcomingBookings = [...activeBookings, ...cancelledBookings]
                     ..sort((a, b) => a.sessionStartsAt.compareTo(b.sessionStartsAt));
+
+                  // Quick-book list becomes visible (e.g. after cancelling
+                  // the last booking) → load it once, lazily.
+                  if (upcomingBookings.isEmpty &&
+                      activeSnap.hasData &&
+                      !_quickBookLoaded &&
+                      !_loadingQuickBook) {
+                    WidgetsBinding.instance
+                        .addPostFrameCallback((_) => _loadQuickBook());
+                  }
+                  if (upcomingBookings.isNotEmpty) _quickBookLoaded = false;
 
                   return RefreshIndicator(
                     color: AppTheme.primary,
@@ -216,7 +279,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       children: [
                         _buildPromotionSection(context, user),
 
-                        if (_completedBookings.isNotEmpty) ...[
+                        if (_lastCompleted != null) ...[
                           const SizedBox(height: 16),
                           _buildLastCompletedSessionCard(context, user),
                         ],
@@ -271,7 +334,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 .bodySmall,
                           ),
                           const SizedBox(height: 12),
-                          if (_loadingQuickBook)
+                          if (_loadingQuickBook || !_quickBookLoaded)
                             const Center(
                               child: Padding(
                                 padding: EdgeInsets.all(24),
@@ -284,7 +347,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             ..._upcomingSessions
                                 .map((s) => SessionCard(
                                       session: s,
-                                      alreadyBooked: _bookedSessionIds.contains(s.id),
+                                      alreadyBooked: bookedSessionIds.contains(s.id),
                                       isCancelled: false,
                                       onBook: () => _quickBook(s),
                                     ))
@@ -317,12 +380,10 @@ class _HomeScreenState extends State<HomeScreen> {
     if (activePromos.isNotEmpty) {
       return Column(
         children: activePromos.map((promo) {
-          final promoMs = promo.createdAt.millisecondsSinceEpoch;
-          final hasCompletedForThisPromo =
-              promo.attended > 0 ||
-              _completedBookings.any((b) =>
-                  b.promotionCreatedAt != null &&
-                  b.promotionCreatedAt!.millisecondsSinceEpoch == promoMs);
+          // `attended` is incremented by syncAttendedSessions for every past
+          // booking charged to this promotion, so it alone tells us whether
+          // there is anything to show (no need to hold the history in memory).
+          final hasCompletedForThisPromo = promo.attended > 0;
 
           return Padding(
             padding: const EdgeInsets.only(bottom: 12),
@@ -499,8 +560,8 @@ class _HomeScreenState extends State<HomeScreen> {
   // ── Last completed session card ───────────────────────────────────────────
 
   Widget _buildLastCompletedSessionCard(BuildContext context, AppUser user) {
-    final last = _completedBookings.first;
-    final existingRating = _ratingsMap[last.sessionId];
+    final last = _lastCompleted!;
+    final existingRating = _lastCompletedRating;
     final isRated = existingRating != null;
 
     return Column(

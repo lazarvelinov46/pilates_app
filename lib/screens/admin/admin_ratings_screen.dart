@@ -1,72 +1,169 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
 import '../../models/rating_model.dart';
 import '../../services/rating_service.dart';
 import '../../theme.dart';
+import '../../utils/firestore_errors.dart';
 
-class AdminRatingsScreen extends StatelessWidget {
+/// Ratings overview. Previously a live listener on the WHOLE ratings
+/// collection (re-created on every tab switch) with the average computed on
+/// the phone. Now:
+///   • count + average come from a server-side aggregation (1 read per 1,000
+///     ratings),
+///   • the list is paged, 20 at a time, newest first,
+///   • pull to refresh reloads both.
+class AdminRatingsScreen extends StatefulWidget {
   const AdminRatingsScreen({super.key});
 
   @override
+  State<AdminRatingsScreen> createState() => _AdminRatingsScreenState();
+}
+
+class _AdminRatingsScreenState extends State<AdminRatingsScreen> {
+  final RatingService _service = RatingService();
+
+  final List<SessionRating> _ratings = [];
+  DocumentSnapshot? _lastDoc;
+  bool _hasMore = true;
+  bool _loading = true;
+  bool _loadingMore = false;
+  int _count = 0;
+  double _average = 0;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+  }
+
+  Future<void> _refresh() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final results = await Future.wait([
+        _service.getRatingsSummary(),
+        _service.getRatingsPage(),
+      ]);
+      final summary = results[0] as ({int count, double average});
+      final page = results[1] as RatingsPage;
+      if (!mounted) return;
+      setState(() {
+        _count = summary.count;
+        _average = summary.average;
+        _ratings
+          ..clear()
+          ..addAll(page.ratings);
+        _lastDoc = page.lastDoc;
+        _hasMore = page.hasMore;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = friendlyError(e);
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _loadMore() async {
+    if (_loadingMore || !_hasMore || _lastDoc == null) return;
+    setState(() => _loadingMore = true);
+    try {
+      final page = await _service.getRatingsPage(startAfter: _lastDoc);
+      if (!mounted) return;
+      setState(() {
+        _ratings.addAll(page.ratings);
+        _lastDoc = page.lastDoc ?? _lastDoc;
+        _hasMore = page.hasMore;
+      });
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(friendlyError(e))),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _loadingMore = false);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final service = RatingService();
+    if (_loading) {
+      return const Center(child: CircularProgressIndicator());
+    }
 
-    return StreamBuilder<List<SessionRating>>(
-      stream: service.streamAllRatings(),
-      builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Center(child: CircularProgressIndicator());
-        }
+    return Scaffold(
+      body: RefreshIndicator(
+        onRefresh: _refresh,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: EdgeInsets.zero,
+          children: [
+            // ── Summary card ─────────────────────────────────────────
+            _SummaryCard(average: _average, totalCount: _count),
+            const Divider(height: 1),
 
-        final ratings = snapshot.data ?? [];
-
-        final double avg = ratings.isEmpty
-            ? 0.0
-            : ratings.map((r) => r.rating).reduce((a, b) => a + b) /
-                ratings.length;
-
-        return Scaffold(
-          body: Column(
-            children: [
-              // ── Summary card ─────────────────────────────────────────
-              _SummaryCard(average: avg, totalCount: ratings.length),
-
-              const Divider(height: 1),
-
-              // ── Ratings list ─────────────────────────────────────────
-              if (ratings.isEmpty)
-                Expanded(
-                  child: Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.star_outline,
-                            size: 48, color: AppTheme.textColor.withValues(alpha: 0.3)),
-                        const SizedBox(height: 12),
-                        Text(
-                          'No ratings yet.',
-                          style: TextStyle(color: AppTheme.textColor.withValues(alpha: 0.45)),
-                        ),
-                      ],
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.all(24),
+                child: Text(_error!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: AppTheme.errorRed)),
+              )
+            else if (_ratings.isEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 80),
+                child: Column(
+                  children: [
+                    Icon(Icons.star_outline,
+                        size: 48,
+                        color: AppTheme.textColor.withValues(alpha: 0.3)),
+                    const SizedBox(height: 12),
+                    Text(
+                      'No ratings yet.',
+                      style: TextStyle(
+                          color: AppTheme.textColor.withValues(alpha: 0.45)),
                     ),
+                  ],
+                ),
+              )
+            else ...[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                child: Column(
+                  children: [
+                    for (final r in _ratings) ...[
+                      _RatingTile(rating: r),
+                      const SizedBox(height: 8),
+                    ],
+                  ],
+                ),
+              ),
+              if (_hasMore)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
+                  child: Center(
+                    child: _loadingMore
+                        ? const CircularProgressIndicator()
+                        : OutlinedButton(
+                            onPressed: _loadMore,
+                            child: const Text('Load more'),
+                          ),
                   ),
                 )
               else
-                Expanded(
-                  child: ListView.separated(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
-                    itemCount: ratings.length,
-                    separatorBuilder: (context, i) =>
-                        const SizedBox(height: 8),
-                    itemBuilder: (_, i) =>
-                        _RatingTile(rating: ratings[i]),
-                  ),
-                ),
+                const SizedBox(height: 32),
             ],
-          ),
-        );
-      },
+          ],
+        ),
+      ),
     );
   }
 }

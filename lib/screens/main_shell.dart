@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 
-import '../services/notification_service.dart';
+import '../services/user_data_repository.dart';
 import 'home/home_screen.dart';
 import 'booking/booking_screen.dart';
 import 'notification_screen.dart';
@@ -17,30 +17,44 @@ class MainShell extends StatefulWidget {
 class _MainShellState extends State<MainShell> {
   int _currentIndex = 0;
 
-  final List<Widget> _screens = const [
+  static const List<Widget> _screens = [
     HomeScreen(),
     BookingScreen(),
     NotificationsScreen(),
     ProfileScreen(),
   ];
 
+  /// Tabs are built the first time they are opened and then kept alive.
+  /// Before, IndexedStack built all four at launch, so Book, Notifications
+  /// and Profile ran their queries even if the user never opened them.
+  final Set<int> _visited = {0};
+
+  late final UserDataRepository _repo =
+      UserDataRepository.forUser(FirebaseAuth.instance.currentUser!.uid);
+
   @override
   Widget build(BuildContext context) {
-    final userId = FirebaseAuth.instance.currentUser!.uid;
-
     return Scaffold(
       body: IndexedStack(
         index: _currentIndex,
-        children: _screens,
+        children: [
+          for (var i = 0; i < _screens.length; i++)
+            _visited.contains(i) ? _screens[i] : const SizedBox.shrink(),
+        ],
       ),
       bottomNavigationBar: StreamBuilder<int>(
-        stream: NotificationService().unreadCountStream(userId),
+        // Stable shared stream: tapping a tab no longer re-creates the
+        // listener (it used to re-read every unread notification).
+        stream: _repo.unreadCount.stream,
         builder: (context, snapshot) {
           final unreadCount = snapshot.data ?? 0;
 
           return BottomNavigationBar(
             currentIndex: _currentIndex,
-            onTap: (index) => setState(() => _currentIndex = index),
+            onTap: (index) => setState(() {
+              _currentIndex = index;
+              _visited.add(index);
+            }),
             type: BottomNavigationBarType.fixed,
             items: [
               const BottomNavigationBarItem(

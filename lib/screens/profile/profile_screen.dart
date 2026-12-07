@@ -7,6 +7,8 @@ import '../../models/user_model.dart';
 import '../../models/promotion_model.dart';
 import '../../models/user_preferences_model.dart';
 import '../../services/user_service.dart';
+import '../../services/user_data_repository.dart';
+import '../../utils/firestore_errors.dart';
 import '../../services/auth_service.dart' show AuthService, ReauthCancelledException;
 import '../../theme.dart';
 import '../login_screen.dart';
@@ -21,6 +23,9 @@ class ProfileScreen extends StatefulWidget {
 class _ProfileScreenState extends State<ProfileScreen> {
   final String userId = FirebaseAuth.instance.currentUser!.uid;
   final UserService _userService = UserService();
+  // Shared users/{uid} listener (also used by Home and Book) instead of a
+  // new listener created inside build().
+  late final UserDataRepository _repo = UserDataRepository.forUser(userId);
   final AuthService _authService = AuthService();
 
   // ── Change Password ────────────────────────────────────────────────────────
@@ -40,7 +45,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content:
-                Text('Error: ${e.toString().replaceFirst('Exception: ', '')}'),
+                Text('Error: ${friendlyError(e)}'),
             backgroundColor: AppTheme.errorRed,
           ),
         );
@@ -252,7 +257,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-              'Error: ${e.toString().replaceFirst('Exception: ', '')}'),
+              'Error: ${friendlyError(e)}'),
           backgroundColor: AppTheme.errorRed,
         ),
       );
@@ -404,7 +409,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
         ],
       ),
       body: StreamBuilder<AppUser>(
-        stream: _userService.getUserStream(userId),
+        stream: _repo.user.stream,
         builder: (context, snap) {
           if (snap.connectionState == ConnectionState.waiting) {
             return const Center(child: CircularProgressIndicator());

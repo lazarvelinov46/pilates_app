@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:table_calendar/table_calendar.dart';
+import '../../../services/session_service.dart';
 import '../../../theme.dart';
 
 class DateSelector extends StatefulWidget {
@@ -47,7 +48,9 @@ class _DateSelectorState extends State<DateSelector> {
 
     return TableCalendar(
       firstDay: DateTime.now(),
-      lastDay: DateTime.now().add(const Duration(days: 365)),
+      // Matches the bookable window loaded by SessionService.
+      lastDay: DateTime.now()
+          .add(const Duration(days: SessionService.bookingWindowDays)),
       focusedDay: _focusedDay,
       selectedDayPredicate: (day) =>
           _isSameDay(day, widget.selectedDate),

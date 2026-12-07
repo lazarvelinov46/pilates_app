@@ -18,6 +18,12 @@ class Booking {
   /// [attended] field. Prevents double-counting on repeated syncs.
   final bool attendanceRecorded;
 
+  /// Denormalized display fields so admin screens don't need one `users/{id}`
+  /// read per attendee. Null on bookings created before they existed;
+  /// those fall back to a batched user lookup.
+  final String? userName;
+  final String? userEmail;
+
   Booking({
     required this.id,
     required this.userId,
@@ -29,6 +35,8 @@ class Booking {
     this.promotionCreatedAt,
     this.isTrialBooking = false,
     this.attendanceRecorded = false,
+    this.userName,
+    this.userEmail,
   });
 
   String get formattedDateTime {
@@ -68,6 +76,8 @@ class Booking {
           : null,
       isTrialBooking: data['isTrialBooking'] as bool? ?? false,
       attendanceRecorded: data['attendanceRecorded'] as bool? ?? false,
+      userName: data['userName'] as String?,
+      userEmail: data['userEmail'] as String?,
     );
   }
 
@@ -93,6 +103,8 @@ class Booking {
       'reminderSent': reminderSent,
       'isTrialBooking': isTrialBooking,
       'attendanceRecorded': attendanceRecorded,
+      if (userName != null) 'userName': userName,
+      if (userEmail != null) 'userEmail': userEmail,
       if (promotionCreatedAt != null)
         'promotionCreatedAt': Timestamp.fromDate(promotionCreatedAt!),
     };

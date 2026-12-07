@@ -1,73 +1,48 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../models/session_model.dart';
+import '../utils/read_logger.dart';
 
 class SessionService {
   final FirebaseFirestore _db = FirebaseFirestore.instance;
 
-  /// Get all active sessions for a specific day (one-shot fetch).
-  Future<List<Session>> getSessionsForDate(DateTime day) async {
-    final startOfDay = DateTime(day.year, day.month, day.day);
-    final endOfDay = startOfDay.add(const Duration(days: 1));
+  /// How far ahead regular users can browse and book.
+  static const int bookingWindowDays = 14;
 
-    final snap = await _db
-        .collection('sessions')
-        .where('active', isEqualTo: true)
-        .where('startsAt', isGreaterThanOrEqualTo: Timestamp.fromDate(startOfDay))
-        .where('startsAt', isLessThan: Timestamp.fromDate(endOfDay))
-        .orderBy('startsAt')
-        .get();
-
-    final now = DateTime.now(); // ← add this
-
-    return snap.docs
-        .where((d) => d.data()['startsAt'] != null)
-        .map((d) => Session.fromFirestore(d))
-        .where((s) => s.startsAt.isAfter(now)) // ← add this
-        .toList();
-  }
-
-  /// Real-time stream of active sessions for [day].
-  /// Automatically reflects capacity changes as other users book/cancel.
-  Stream<List<Session>> streamSessionsForDate(DateTime day) {
-    final startOfDay = DateTime(day.year, day.month, day.day);
-    final endOfDay = startOfDay.add(const Duration(days: 1));
-
+  /// Real-time stream of active sessions from the start of today through
+  /// [bookingWindowDays] days ahead. The Book tab opens ONE listener on this
+  /// window and filters per day on the client, so switching days costs no
+  /// reads and calendar dots come from the same data. Spot counts
+  /// (`bookedCount`) stay live: 1 read per booking/cancel in the window.
+  /// Index: sessions | active ASC, startsAt ASC
+  Stream<List<Session>> streamBookableWindow() {
+    final now = DateTime.now();
+    final from = DateTime(now.year, now.month, now.day);
+    final to = from.add(const Duration(days: bookingWindowDays + 1));
     return _db
         .collection('sessions')
         .where('active', isEqualTo: true)
-        .where('startsAt', isGreaterThanOrEqualTo: Timestamp.fromDate(startOfDay))
-        .where('startsAt', isLessThan: Timestamp.fromDate(endOfDay))
+        .where('startsAt', isGreaterThanOrEqualTo: Timestamp.fromDate(from))
+        .where('startsAt', isLessThan: Timestamp.fromDate(to))
         .orderBy('startsAt')
-        .snapshots()
-        .map((snap) {
-          final now = DateTime.now(); // ← add this
-          return snap.docs
-              .where((d) => d.data()['startsAt'] != null)
-              .map((d) => Session.fromFirestore(d))
-              .where((s) => s.startsAt.isAfter(now)) // ← add this
-              .toList();
-        });
+        .loggedSnapshots('book.sessionWindow')
+        .map((snap) => snap.docs
+            .where((d) => d.data()['startsAt'] != null)
+            .map((d) => Session.fromFirestore(d))
+            .toList());
   }
 
-  /// Get all sessions in a date range (for calendar dots).
-  Future<List<Session>> getSessionsInRange(
-    DateTime from,
-    DateTime to,
-  ) async {
-    final snap = await _db
+  /// Admin calendar: every session (active or cancelled) in the month that
+  /// starts at [month]. Re-created only when the admin changes month.
+  Stream<List<Session>> streamSessionsForMonth(DateTime month) {
+    final from = DateTime(month.year, month.month);
+    final to = DateTime(month.year, month.month + 1);
+    return _db
         .collection('sessions')
-        .where('active', isEqualTo: true)
-        .where(
-          'startsAt',
-          isGreaterThanOrEqualTo: Timestamp.fromDate(from),
-        )
-        .where(
-          'startsAt',
-          isLessThanOrEqualTo: Timestamp.fromDate(to),
-        )
-        .get();
-
-    return snap.docs.map(Session.fromFirestore).toList();
+        .where('startsAt', isGreaterThanOrEqualTo: Timestamp.fromDate(from))
+        .where('startsAt', isLessThan: Timestamp.fromDate(to))
+        .orderBy('startsAt')
+        .loggedSnapshots('admin.sessionsMonth')
+        .map((snap) => snap.docs.map((d) => Session.fromFirestore(d)).toList());
   }
 
   /// Get the next [limit] upcoming sessions that aren't full.
@@ -81,7 +56,7 @@ class SessionService {
         .where('startsAt', isGreaterThan: Timestamp.fromDate(now))
         .orderBy('startsAt')
         .limit(limit * 3) // fetch more so we can filter full sessions client-side
-        .get();
+        .loggedGet('home.quickBookSessions');
 
     final sessions = snap.docs
         .where((d) => d.data()['startsAt'] != null)
@@ -107,7 +82,7 @@ class SessionService {
         .where('active', isEqualTo: true)
         .where('startsAt', isGreaterThanOrEqualTo: Timestamp.fromDate(startOfDay))
         .where('startsAt', isLessThan: Timestamp.fromDate(endOfDay))
-        .get();
+        .loggedGet('admin.createSession.overlapCheck');
 
     final hasOverlap = snap.docs.any((doc) {
       final existingStart = (doc['startsAt'] as Timestamp).toDate();
@@ -156,7 +131,7 @@ class SessionService {
         .collection('bookings')
         .where('sessionId', isEqualTo: sessionId)
         .where('status', isEqualTo: 'active')
-        .get();
+        .loggedGet('admin.cancelSession.bookings');
 
     for (final bookingDoc in bookingsSnap.docs) {
       final bookingData = bookingDoc.data();
@@ -167,6 +142,7 @@ class SessionService {
 
       await _db.runTransaction((tx) async {
         final userSnap = await tx.get(userRef);
+        ReadLogger.manual('admin.cancelSession.tx(user)', 1);
         if (!userSnap.exists) return;
 
         final userData = userSnap.data()!;
@@ -255,20 +231,4 @@ class SessionService {
     await _db.collection('sessions').doc(sessionId).update({'active': false});
   }
 
-  Future<Set<DateTime>> getAvailableSessionDates() async {
-    final now = DateTime.now();
-    final end = now.add(const Duration(days: 365));
-
-    final snap = await FirebaseFirestore.instance
-        .collection('sessions')
-        .where('startsAt', isGreaterThanOrEqualTo: Timestamp.fromDate(now))
-        .where('startsAt', isLessThan: Timestamp.fromDate(end))
-        .where('active', isEqualTo: true)
-        .get();
-
-    return snap.docs.map((doc) {
-      final date = (doc['startsAt'] as Timestamp).toDate();
-      return DateTime(date.year, date.month, date.day);
-    }).toSet();
-  }
 }

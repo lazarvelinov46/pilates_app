@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../../models/promotion_assignment_model.dart';
 import '../../theme.dart';
+import '../../utils/read_logger.dart';
 
 class OwnerAssignmentsScreen extends StatefulWidget {
   const OwnerAssignmentsScreen({super.key});
@@ -25,13 +26,38 @@ class _OwnerAssignmentsScreenState extends State<OwnerAssignmentsScreen> {
       ..sort((a, b) => a.assignedAt.compareTo(b.assignedAt));
   }
 
+  /// Visible month; the listener covers only this month (was: the whole
+  /// collection, re-subscribed on every date tap).
+  DateTime _displayMonth = DateTime(DateTime.now().year, DateTime.now().month);
+  late Stream<QuerySnapshot<Map<String, dynamic>>> _monthStream =
+      _streamForMonth(_displayMonth);
+
+  Stream<QuerySnapshot<Map<String, dynamic>>> _streamForMonth(DateTime m) {
+    return FirebaseFirestore.instance
+        .collection('promotion_assignments')
+        .where('assignedAt',
+            isGreaterThanOrEqualTo: Timestamp.fromDate(DateTime(m.year, m.month)))
+        .where('assignedAt',
+            isLessThan: Timestamp.fromDate(DateTime(m.year, m.month + 1)))
+        .orderBy('assignedAt', descending: true)
+        .loggedSnapshots('owner.assignmentsMonth');
+  }
+
+  void _changeMonth(DateTime month) {
+    final now = DateTime.now();
+    setState(() {
+      _displayMonth = DateTime(month.year, month.month);
+      _monthStream = _streamForMonth(_displayMonth);
+      _selectedDate = (now.year == month.year && now.month == month.month)
+          ? now
+          : DateTime(month.year, month.month, 1);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
-    return StreamBuilder<QuerySnapshot>(
-      stream: FirebaseFirestore.instance
-          .collection('promotion_assignments')
-          .orderBy('assignedAt', descending: true)
-          .snapshots(),
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      stream: _monthStream,
       builder: (context, snapshot) {
         final all = snapshot.hasData
             ? snapshot.data!.docs
@@ -56,6 +82,8 @@ class _OwnerAssignmentsScreenState extends State<OwnerAssignmentsScreen> {
           body: Column(children: [
             _OwnerCalendar(
               selectedDate: _selectedDate,
+              displayMonth: _displayMonth,
+              onMonthChanged: _changeMonth,
               datesWithAssignments: datesWithAssignments,
               onDateSelected: (date) => setState(() => _selectedDate = date),
             ),
@@ -176,11 +204,15 @@ class _AssignmentTile extends StatelessWidget {
 
 class _OwnerCalendar extends StatefulWidget {
   final DateTime selectedDate;
+  final DateTime displayMonth;
+  final ValueChanged<DateTime> onMonthChanged;
   final Set<DateTime> datesWithAssignments;
   final ValueChanged<DateTime> onDateSelected;
 
   const _OwnerCalendar({
     required this.selectedDate,
+    required this.displayMonth,
+    required this.onMonthChanged,
     required this.datesWithAssignments,
     required this.onDateSelected,
   });
@@ -190,14 +222,8 @@ class _OwnerCalendar extends StatefulWidget {
 }
 
 class _OwnerCalendarState extends State<_OwnerCalendar> {
-  late DateTime _displayMonth;
-
-  @override
-  void initState() {
-    super.initState();
-    _displayMonth =
-        DateTime(widget.selectedDate.year, widget.selectedDate.month);
-  }
+  // Month is owned by the parent so it can bound its query to it.
+  DateTime get _displayMonth => widget.displayMonth;
 
   @override
   Widget build(BuildContext context) {
@@ -266,7 +292,7 @@ class _OwnerCalendarState extends State<_OwnerCalendar> {
         Row(children: [
           IconButton(
             icon: const Icon(Icons.chevron_left),
-            onPressed: () => setState(() => _displayMonth =
+            onPressed: () => widget.onMonthChanged(
                 DateTime(_displayMonth.year, _displayMonth.month - 1)),
           ),
           Expanded(
@@ -278,7 +304,7 @@ class _OwnerCalendarState extends State<_OwnerCalendar> {
           ),
           IconButton(
             icon: const Icon(Icons.chevron_right),
-            onPressed: () => setState(() => _displayMonth =
+            onPressed: () => widget.onMonthChanged(
                 DateTime(_displayMonth.year, _displayMonth.month + 1)),
           ),
         ]),

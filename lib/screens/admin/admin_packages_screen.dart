@@ -2,21 +2,41 @@ import 'package:flutter/material.dart';
 import '../../models/package_model.dart';
 import '../../services/package_service.dart';
 import '../../theme.dart';
+import '../../utils/firestore_errors.dart';
 
-class AdminPackagesScreen extends StatelessWidget {
+class AdminPackagesScreen extends StatefulWidget {
   final bool canEdit;
   const AdminPackagesScreen({super.key, this.canEdit = false});
 
   @override
+  State<AdminPackagesScreen> createState() => _AdminPackagesScreenState();
+}
+
+/// Packages rarely change, so this is a one-time server read when the tab is
+/// first opened (kept alive afterwards) plus a reload after each edit,
+/// instead of a live listener re-created on every rebuild.
+class _AdminPackagesScreenState extends State<AdminPackagesScreen> {
+  final PackageService service = PackageService();
+  late Future<List<Package>> _future = service.getPackages();
+
+  bool get canEdit => widget.canEdit;
+
+  void _reload() {
+    if (!mounted) return;
+    setState(() => _future = service.getPackages());
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final service = PackageService();
-    return StreamBuilder<List<Package>>(
-      stream: service.streamPackages(),
+    return FutureBuilder<List<Package>>(
+      future: _future,
       builder: (context, snapshot) {
         final packages = snapshot.data ?? [];
         return Scaffold(
           body: snapshot.connectionState == ConnectionState.waiting
               ? const Center(child: CircularProgressIndicator())
+              : snapshot.hasError
+                  ? Center(child: Text(friendlyError(snapshot.error!)))
               : packages.isEmpty
                   ? const Center(child: Text('No packages yet.'))
                   : ListView.separated(
@@ -78,6 +98,7 @@ class AdminPackagesScreen extends StatelessWidget {
               } else {
                 await service.updatePackage(packageId: existing.id, name: nameCtrl.text.trim(), numberOfSessions: int.parse(sessCtrl.text.trim()));
               }
+              _reload();
               if (context.mounted) Navigator.pop(context);
             },
             child: Text(existing == null ? 'Create' : 'Save'),
@@ -99,6 +120,7 @@ class AdminPackagesScreen extends StatelessWidget {
             style: ElevatedButton.styleFrom(backgroundColor: AppTheme.errorRed),
             onPressed: () async {
               await service.deletePackage(pkg.id);
+              _reload();
               if (context.mounted) Navigator.pop(context);
             },
             child: const Text('Delete', style: TextStyle(color: Colors.white)),

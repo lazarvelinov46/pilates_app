@@ -4,6 +4,8 @@ import 'package:google_sign_in/google_sign_in.dart';
 
 import '../models/user_model.dart';
 import '../models/user_preferences_model.dart';
+import '../utils/read_logger.dart';
+import 'user_data_repository.dart';
 
 // Thrown when the user cancels re-authentication during account deletion.
 class ReauthCancelledException implements Exception {
@@ -119,7 +121,7 @@ class AuthService {
     final user = userCredential.user;
     if (user == null) throw Exception('Google authentication failed.');
 
-    final doc = await _db.collection('users').doc(user.uid).get();
+    final doc = await _db.collection('users').doc(user.uid).loggedGet('auth.googleSignIn.user');
 
     if (!doc.exists) {
       final status = await _getDeletedAccountStatus(user.email ?? '');
@@ -148,7 +150,7 @@ class AuthService {
   // ── Helpers ───────────────────────────────────────────────────────────────
 
   Future<AppUser> _getUserFromFirestore(String uid) async {
-    final doc = await _db.collection('users').doc(uid).get();
+    final doc = await _db.collection('users').doc(uid).loggedGet('auth.currentUser');
     if (!doc.exists) throw Exception('User document does not exist.');
     return AppUser.fromFirestore(doc);
   }
@@ -162,7 +164,7 @@ class AuthService {
     final doc = await _db
         .collection('deleted_accounts')
         .doc(email.toLowerCase())
-        .get();
+        .loggedGet('auth.deletedAccountCheck');
     return (
       isReturning: doc.exists,
       trialSessionUsed:
@@ -178,7 +180,7 @@ class AuthService {
         .collection('packages')
         .where('name', isEqualTo: 'Lilla Welcome')
         .limit(1)
-        .get();
+        .loggedGet('auth.welcomePackage');
 
     if (packagesSnap.docs.isEmpty) return;
 
@@ -245,7 +247,7 @@ class AuthService {
     final userRef = _db.collection('users').doc(uid);
 
     // ── Read trial status before deletion ──────────────────────────────────
-    final userSnap = await userRef.get();
+    final userSnap = await userRef.loggedGet('auth.deleteAccount.user');
     final trialUsed = userSnap.data()?['trialSessionUsed'] as bool? ?? false;
     final email = (user.email ?? '').toLowerCase();
 
@@ -256,7 +258,7 @@ class AuthService {
         .where('userId', isEqualTo: uid)
         .where('status', isEqualTo: 'active')
         .where('sessionStartsAt', isGreaterThan: now)
-        .get();
+        .loggedGet('auth.deleteAccount.bookings');
 
     if (bookingsSnap.docs.isNotEmpty) {
       // Group cancellations by session to avoid multiple increments on the
@@ -294,7 +296,7 @@ class AuthService {
     }
 
     // ── Delete notifications sub-collection ───────────────────────────────
-    final notifSnap = await userRef.collection('notifications').get();
+    final notifSnap = await userRef.collection('notifications').loggedGet('auth.deleteAccount.notifications');
     if (notifSnap.docs.isNotEmpty) {
       final batch = _db.batch();
       for (final doc in notifSnap.docs) {
@@ -304,6 +306,7 @@ class AuthService {
     }
 
     // ── Delete Firestore user doc and Firebase Auth account ───────────────
+    UserDataRepository.reset(); // stop listening before the doc disappears
     await userRef.delete();
     await user.delete();
   }
@@ -311,6 +314,7 @@ class AuthService {
   // ── Sign out ──────────────────────────────────────────────────────────────
 
   Future<void> signOut() async {
+    UserDataRepository.reset();
     await _googleSignIn.signOut();
     await _auth.signOut();
   }

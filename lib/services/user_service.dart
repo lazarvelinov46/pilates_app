@@ -3,6 +3,7 @@ import '../models/package_model.dart';
 import '../models/promotion_assignment_model.dart';
 import '../models/user_model.dart';
 import '../models/user_preferences_model.dart';
+import '../utils/read_logger.dart';
 
 class UserService {
   final FirebaseFirestore _db = FirebaseFirestore.instance;
@@ -15,7 +16,7 @@ class UserService {
         .where('email', isGreaterThanOrEqualTo: query.trim())
         .where('email', isLessThanOrEqualTo: '${query.trim()}\uf8ff')
         .limit(20)
-        .get();
+        .loggedGet('admin.searchUsers');
     return snap.docs.map((doc) {
       final data = doc.data();
       return {
@@ -31,7 +32,7 @@ class UserService {
     return _db
         .collection('users')
         .doc(userId)
-        .snapshots()
+        .loggedSnapshots('user.doc')
         .map((snap) => AppUser.fromFirestore(snap));
   }
 
@@ -58,32 +59,60 @@ class UserService {
   // Comparing against sessionStartsAt is intentional: once a session begins
   // the slot is consumed whether the user physically attended or not.
 
+  /// User-doc field: `sessionStartsAt` of the latest past booking this sync
+  /// has already looked at. Only bookings after it are read on the next sync,
+  /// so a Home load costs 0–2 reads instead of the user's whole history.
+  /// Users without it (everyone, on first run after the update) get one
+  /// full scan of their past bookings, after which it is set. No migration.
+  static const String attendanceSyncedThroughField = 'attendanceSyncedThrough';
+
   Future<void> syncAttendedSessions(String userId) async {
+    final userRef = _db.collection('users').doc(userId);
     final nowTs = Timestamp.fromDate(DateTime.now());
 
-    // Fetch all past active bookings. The composite index needed is:
-    //   bookings | userId ASC · status ASC · sessionStartsAt ASC
-    // Firestore will surface a link to create it on first run if absent.
-    final snap = await _db
+    // The user doc is kept fresh in the cache by the shared user listener,
+    // so this is normally free. A stale value can only be older (the field
+    // only moves forward), which just means re-reading a few recorded docs.
+    final cachedUser = await getCacheFirst(userRef, 'home.syncAttendance.user');
+    final syncedThrough =
+        cachedUser.data()?[attendanceSyncedThroughField] as Timestamp?;
+
+    // Index: bookings | userId ASC · status ASC · sessionStartsAt ASC
+    // (already existed — no new index needed).
+    Query<Map<String, dynamic>> query = _db
         .collection('bookings')
         .where('userId', isEqualTo: userId)
         .where('status', isEqualTo: 'active')
-        .where('sessionStartsAt', isLessThan: nowTs)
-        .get();
-
+        .where('sessionStartsAt', isLessThan: nowTs);
+    if (syncedThrough != null) {
+      query = query.where('sessionStartsAt', isGreaterThan: syncedThrough);
+    }
+    final snap = await query.loggedGet('home.syncAttendance');
     if (snap.docs.isEmpty) return;
 
-    // Client-side filter: skip already-recorded ones (handles legacy bookings
-    // that predate the attendanceRecorded field — they'll be treated as false).
+    // Newest session start among everything returned: all of these are
+    // either recorded now or were recorded before, so the next sync can
+    // start after it. (Sessions that have started can no longer be booked,
+    // so no booking can later appear behind this point.)
+    final newSyncedThrough = snap.docs
+        .map((d) => d.data()['sessionStartsAt'] as Timestamp)
+        .reduce((a, b) => a.compareTo(b) >= 0 ? a : b);
+
+    // Missing field (bookings made before the field existed) = not recorded,
+    // same as the original client-side filter.
     final toProcess = snap.docs
-        .where((doc) => doc.data()['attendanceRecorded'] != true)
+        .where((d) => d.data()['attendanceRecorded'] != true)
         .toList();
 
-    if (toProcess.isEmpty) return;
+    if (toProcess.isEmpty) {
+      // Nothing to count — only move the marker forward (1 write, no reads).
+      await userRef.update({attendanceSyncedThroughField: newSyncedThrough});
+      return;
+    }
 
     await _db.runTransaction((tx) async {
-      final userRef = _db.collection('users').doc(userId);
       final userSnap = await tx.get(userRef);
+      ReadLogger.manual('home.syncAttendance.tx(user)', 1);
       if (!userSnap.exists) return;
 
       final userData = userSnap.data()!;
@@ -158,6 +187,14 @@ class UserService {
         updates['promotionHistory'] = [...existingHistory, ...toArchive];
       }
 
+      // Advance the sync marker in the same write (never move it backwards).
+      final currentMarker =
+          userData[attendanceSyncedThroughField] as Timestamp?;
+      if (currentMarker == null ||
+          newSyncedThrough.compareTo(currentMarker) > 0) {
+        updates[attendanceSyncedThroughField] = newSyncedThrough;
+      }
+
       tx.update(userRef, updates);
     });
   }
@@ -178,7 +215,7 @@ class UserService {
     final promoCreatedAt = Timestamp.fromDate(now);
 
     // Read user to check trial state before opening the transaction.
-    final userSnap = await userRef.get();
+    final userSnap = await userRef.loggedGet('admin.assignPromotion.user');
     final data = userSnap.data()!;
     final trialSessionUsed = data['trialSessionUsed'] as bool? ?? false;
 
@@ -193,7 +230,7 @@ class UserService {
           .where('isTrialBooking', isEqualTo: true)
           .where('status', isEqualTo: 'active')
           .limit(1)
-          .get();
+          .loggedGet('admin.assignPromotion.trialBooking');
 
       if (trialSnap.docs.isNotEmpty) {
         trialBookingRef = trialSnap.docs.first.reference;
@@ -217,6 +254,7 @@ class UserService {
 
     await _db.runTransaction((tx) async {
       final freshSnap = await tx.get(userRef);
+      ReadLogger.manual('admin.assignPromotion.tx(user)', 1);
       final freshData = freshSnap.data()!;
 
       final newPromo = {

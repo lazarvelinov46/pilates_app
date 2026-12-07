@@ -6,6 +6,7 @@ import '../../../models/rating_model.dart';
 import '../../../models/user_model.dart';
 import '../../../services/rating_service.dart';
 import '../../../theme.dart';
+import '../../../utils/firestore_errors.dart';
 
 // ─── Public entry-point ───────────────────────────────────────────────────────
 
@@ -328,7 +329,7 @@ class _RateSessionDialogState extends State<_RateSessionDialog> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-                'Error: ${e.toString().replaceFirst('Exception: ', '')}'),
+                'Error: ${friendlyError(e)}'),
             backgroundColor: AppTheme.errorRed,
           ),
         );

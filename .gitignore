@@ -47,3 +47,6 @@ app.*.map.json
 # Release signing — never commit these
 /android/key.properties
 /android/app/keystore.jks
+
+# Firebase Admin SDK keys
+*service-account*.json

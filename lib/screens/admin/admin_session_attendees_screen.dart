@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 import '../../models/session_model.dart';
 import '../../models/booking_model.dart';
 import '../../services/booking_service.dart';
+import '../../utils/read_logger.dart';
 
 class _AttendeeInfo {
   final Booking booking;
@@ -19,10 +20,14 @@ class _AttendeeInfo {
     required this.email,
   });
 
-  String get fullName => '$name $surname';
-  String get initials =>
-      '${name.isNotEmpty ? name[0] : ''}${surname.isNotEmpty ? surname[0] : ''}'
-          .toUpperCase();
+  String get fullName => '$name $surname'.trim();
+  String get initials => fullName
+      .split(RegExp(r'\s+'))
+      .where((p) => p.isNotEmpty)
+      .take(2)
+      .map((p) => p[0])
+      .join()
+      .toUpperCase();
 }
 
 class AdminSessionAttendeesScreen extends StatefulWidget {
@@ -63,32 +68,54 @@ class _AdminSessionAttendeesScreenState
       return;
     }
 
-    // Fetch all user docs in parallel.
-    final userFutures = bookings.map((b) async {
+    // New bookings carry userName/userEmail, so no user reads are needed.
+    // Older bookings (made before these fields existed) are resolved with batched
+    // `whereIn` reads (≤30 ids per query) and cached for the life of the
+    // screen, so later booking updates don't re-read anyone.
+    final missing = bookings
+        .where((b) => b.userName == null && !_userCache.containsKey(b.userId))
+        .map((b) => b.userId)
+        .toSet()
+        .toList();
+    for (var i = 0; i < missing.length; i += 30) {
+      final chunk =
+          missing.sublist(i, i + 30 > missing.length ? missing.length : i + 30);
       try {
-        final doc = await _db.collection('users').doc(b.userId).get();
-        final data = doc.data();
-        if (data == null) return null;
-        return _AttendeeInfo(
-          booking: b,
-          name: data['name'] ?? '',
-          surname: data['surname'] ?? '',
-          email: data['email'] ?? '',
-        );
+        final snap = await _db
+            .collection('users')
+            .where(FieldPath.documentId, whereIn: chunk)
+            .loggedGet('admin.attendees.legacyUsers');
+        for (final doc in snap.docs) {
+          final data = doc.data();
+          _userCache[doc.id] = (
+            name: '${data['name'] ?? ''} ${data['surname'] ?? ''}'.trim(),
+            email: data['email'] as String? ?? '',
+          );
+        }
       } catch (_) {
-        return null;
+        // Fall through: those attendees show their user id instead.
       }
-    });
-
-    final results = await Future.wait(userFutures);
+    }
     if (!mounted) return;
 
+    final results = bookings.map((b) {
+      final cached = _userCache[b.userId];
+      return _AttendeeInfo(
+        booking: b,
+        name: b.userName ?? cached?.name ?? b.userId,
+        surname: '',
+        email: b.userEmail ?? cached?.email ?? '',
+      );
+    });
+
     setState(() {
-      _attendees = results.whereType<_AttendeeInfo>().toList()
+      _attendees = results.toList()
         ..sort((a, b) => a.fullName.compareTo(b.fullName));
       _loading = false;
     });
   }
+
+  final Map<String, ({String name, String email})> _userCache = {};
 
   @override
   void dispose() {

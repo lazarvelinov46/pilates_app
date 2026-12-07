@@ -21,6 +21,7 @@ class _AdminShellState extends State<AdminShell> {
   int _currentIndex = 0;
   late final List<Widget> _screens;
   late final List<BottomNavigationBarItem> _navItems;
+  final Set<int> _visited = {0};
 
   @override
   void initState() {
@@ -86,10 +87,22 @@ class _AdminShellState extends State<AdminShell> {
           ),
         ],
       ),
-      body: _screens[_currentIndex],
+      // Tabs are built on first visit and then kept alive. Before, only the
+      // current tab existed, so every tab switch disposed the old screen and
+      // re-ran all of the new screen's queries from scratch.
+      body: IndexedStack(
+        index: _currentIndex,
+        children: [
+          for (var i = 0; i < _screens.length; i++)
+            _visited.contains(i) ? _screens[i] : const SizedBox.shrink(),
+        ],
+      ),
       bottomNavigationBar: BottomNavigationBar(
         currentIndex: _currentIndex,
-        onTap: (i) => setState(() => _currentIndex = i),
+        onTap: (i) => setState(() {
+          _currentIndex = i;
+          _visited.add(i);
+        }),
         items: _navItems,
       ),
     );

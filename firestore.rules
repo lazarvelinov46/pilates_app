@@ -31,11 +31,15 @@ service cloud.firestore {
     }
 
     // ---------------- USERS ----------------
+    // NOTE on cost: isAdmin*/isOwnerRole() do a get() of the caller's user
+    // doc, which is billed as a read. Conditions are written as
+    // `<cheap check> || isAdminOrOwner()` so `||` short-circuits and regular
+    // users never pay for that lookup.
     match /users/{userId} {
-      allow read, create, update: if isDocOwner(userId);
-      allow read, update:         if isAdminOrOwner();
-      allow list:                 if isAdminOrOwner();
-      allow delete:               if isDocOwner(userId);
+      allow read, update:  if isDocOwner(userId) || isAdminOrOwner();
+      allow create:        if isDocOwner(userId);
+      allow list:          if isAdminOrOwner();
+      allow delete:        if isDocOwner(userId);
 
       // ── Notifications subcollection ──────────────────────────────────────
       match /notifications/{notificationId} {
@@ -50,14 +54,21 @@ service cloud.firestore {
       allow read:          if isSignedIn();
       allow create:        if isAdminOrOwner();
       allow delete:        if isAdminOrOwner();
-      allow update:        if isSignedIn();
+      // Regular users may only move the denormalized spot counter, which the
+      // booking / cancellation transactions and account deletion maintain.
+      // Everything else (capacity, startsAt, active…) is admin-only.
+      allow update:        if (isSignedIn()
+                               && request.resource.data.diff(resource.data)
+                                  .affectedKeys().hasOnly(['bookedCount']))
+                             || isAdminOrOwner();
     }
 
     // ---------------- BOOKINGS ----------------
     match /bookings/{bookingId} {
-      allow get:    if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow list:   if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow read:   if isAdminOrOwner();
+      allow read:   if isSignedIn()
+        && (resource.data.userId == request.auth.uid || isAdminOrOwner());
+      // userName / userEmail are denormalized display fields written at
+      // booking time (no extra rule needed: create is not field-restricted).
       allow create: if isSignedIn()
         && request.resource.data.userId == request.auth.uid;
 
@@ -99,8 +110,10 @@ service cloud.firestore {
 
     // ---------------- RATINGS ----------------
     match /ratings/{ratingId} {
-      allow read: if isAdminOrOwner() ||
-        (isSignedIn() && resource.data.userId == request.auth.uid);
+      // Cheap ownership check first so users don't pay for the role lookup.
+      // Admin aggregation (count/average) queries are covered by isAdminOrOwner.
+      allow read: if isSignedIn()
+        && (resource.data.userId == request.auth.uid || isAdminOrOwner());
       allow create: if isSignedIn() &&
         request.resource.data.userId == request.auth.uid;
       allow update, delete: if false;
